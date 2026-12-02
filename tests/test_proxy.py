@@ -232,3 +232,53 @@ def test_a_local_connection_never_displaces_the_app(tmp_path):
     assert relay.app_link is app and relay.app_connected  # The app stays through each poll.
     relay.claim_app_link(AppLink(3, WsStream(), None, local=True))
     assert relay.app_link is app
+
+
+def test_the_app_takes_the_scope_slot_from_the_relays_own_connection(tmp_path, monkeypatch):
+    monkeypatch.setattr("dwarf_relay.proxy.SLOT_SETTLE_S", 0)
+
+    async def scenario():
+        holder = []  # The scope takes one control client and refuses the rest.
+
+        async def scope(reader, writer):
+            if holder:
+                writer.write(b"OCCUPIED")
+                writer.close()
+                return
+            holder.append(writer)
+            try:
+                while data := await reader.read(1024):
+                    writer.write(b"scope:" + data)
+                    await writer.drain()
+            finally:
+                holder.clear()
+                writer.close()
+
+        upstream = await asyncio.start_server(scope, "127.0.0.1", 0)
+        upstream_port = upstream.sockets[0].getsockname()[1]
+        relay = Relay("127.0.0.1", Log(tmp_path / "proxy.jsonl", full=False), ports=(0,))
+        relay._upstream_port = lambda _: upstream_port
+        kinds = iter([True, False])  # The relay's own tool connects first, then the app.
+        relay.is_local = lambda peer: next(kinds)
+        server = await asyncio.start_server(lambda r, w: relay.handle(9900, r, w), "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        tool_reader, tool_writer = await asyncio.open_connection("127.0.0.1", port)
+        tool_writer.write(b"tool")
+        assert await asyncio.wait_for(tool_reader.read(1024), 5) == b"scope:tool"
+
+        app_reader, app_writer = await asyncio.open_connection("127.0.0.1", port)
+        app_writer.write(b"app")
+        app_reply = await asyncio.wait_for(app_reader.read(1024), 5)
+        tool_after = await asyncio.wait_for(tool_reader.read(1024), 5)
+
+        app_writer.close()
+        tool_writer.close()
+        server.close()
+        upstream.close()
+        return app_reply, tool_after, relay.local_control
+
+    app_reply, tool_after, local_control = asyncio.run(scenario())
+    assert app_reply == b"scope:app"
+    assert tool_after == b"", "the tool's connection was closed so the app could have the slot"
+    assert local_control == {}
