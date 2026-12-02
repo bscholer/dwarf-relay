@@ -5,6 +5,7 @@ import logging
 import math
 import os
 import threading
+import time
 import uuid
 
 from . import __version__, frame, models
@@ -20,6 +21,7 @@ MAX_MOVE_SECONDS = 5.0
 LOCK_WAIT_S = 30.0
 MAX_FRAMES = 500
 LOCAL_RELAY = "127.0.0.1"
+APP_HEADER_WAIT_S = 3.0
 
 
 MIN_PITCH = 0.0
@@ -103,10 +105,19 @@ class Service:
             album.close()
         return self._album_root
 
+    def _app_link(self):
+        """The app's connection once it has sent a packet, since a new connection has no header to copy yet."""
+        end = time.monotonic() + APP_HEADER_WAIT_S
+        while True:
+            link = self.relay.app_link
+            if link is None or link.local or link.header or time.monotonic() >= end:
+                return link
+            time.sleep(0.05)
+
     def _client(self):
         from .proxy import RelayClient
 
-        link = self.relay.app_link
+        link = self._app_link()
         return RelayClient(self.relay, self.loop) if link and link.header else Client(LOCAL_RELAY, header=self.model.header)
 
     def _scope(self) -> Scope:

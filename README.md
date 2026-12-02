@@ -48,7 +48,7 @@ Set `DWARF3_HOST` for each command (the name predates the other models). `prepar
 
 ## Relay
 
-`dwarf-relay proxy` lets the DWARFLAB app and local tools share the one control connection. Enter the relay IP in the app. The app shows the relay as `DWARF3_RELAY1`.
+`dwarf-relay proxy` lets the DWARFLAB app and local tools share the one control connection. If a local tool holds the connection when the app connects, the relay closes the tool's connection so the app gets it. The tool reconnects and rides on the app's connection. Enter the relay IP in the app. The app shows the relay as `DWARF3_RELAY1`.
 
 ```sh
 dwarf-relay proxy --log-dir data/proxy

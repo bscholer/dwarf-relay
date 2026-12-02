@@ -33,6 +33,8 @@ INJECT_PORT = 9901
 # of the same length (DWARF3_RELAY1 for a DWARF 3), so Content-Length and protobuf sizes stay valid.
 SCOPE_NAME = re.compile(rb"DWARF(?:3|_mini|II|_II|2)?_[0-9A-F]{6}(?![0-9A-Za-z])")
 INJECT_WAIT_S = 1.0
+EVICT_WAIT_S = 2.0  # How long to wait for a local connection to finish closing when the app arrives.
+SLOT_SETTLE_S = 0.3  # A pause after that, so the scope sees its single control slot free.
 MAX_API_CAPTURE = 1 << 20
 REQUEST_LINE = re.compile(rb"^(GET|POST|PUT|DELETE|PATCH|HEAD) (\S+) HTTP/1\.[01]\r\n", re.MULTILINE)
 MAX_BODY_LOG = 300
@@ -207,6 +209,7 @@ class Relay:
         self.ports = ports
         self.connection_id = 0
         self.app_link: AppLink | None = None
+        self.local_control: dict[int, tuple] = {}  # The relay's own control connections: conn -> (writers, finished).
         self.subscribers: list[queue.Queue] = []
         self.metrics = Metrics()
         self._capture_flag = False
@@ -258,11 +261,32 @@ class Relay:
             servers.append(await asyncio.start_server(handler, host, port))
         return servers
 
+    @staticmethod
+    def is_local(peer) -> bool:
+        return bool(peer) and peer[0] == "127.0.0.1"
+
+    async def make_room_for_app(self, conn: int) -> None:
+        """Close the relay's own control connections, so the app gets the scope's one control slot.
+
+        The tools reconnect on their own, and then share the app's connection."""
+        held = list(self.local_control.items())
+        if not held:
+            return
+        self.log.write(event="local_evicted", conn=conn, closed=[c for c, _ in held])
+        for _, (writers, _) in held:
+            for w in writers:
+                w.close()
+        await asyncio.wait([asyncio.ensure_future(finished.wait()) for _, (_, finished) in held], timeout=EVICT_WAIT_S)
+        await asyncio.sleep(SLOT_SETTLE_S)
+
     async def handle(self, port: int, reader, writer) -> None:
         self.connection_id += 1
         conn = self.connection_id
         peer = writer.get_extra_info("peername")
+        local = self.is_local(peer)
         self.log.write(event="open", conn=conn, port=port, peer=str(peer))
+        if port == CONTROL_PORT and not local:
+            await self.make_room_for_app(conn)
         try:
             up_reader, up_writer = await asyncio.open_connection(self.upstream, self._upstream_port(port))
         except OSError as exc:
@@ -271,11 +295,18 @@ class Relay:
             return
         started = time.monotonic()
         totals: dict[str, int] = {}
-        await asyncio.gather(
-            self._pump(conn, port, "app", reader, up_writer, local=bool(peer) and peer[0] == "127.0.0.1", totals=totals),
-            self._pump(conn, port, "scope", up_reader, writer, totals=totals),
-            return_exceptions=True,
-        )
+        finished = asyncio.Event()
+        if port == CONTROL_PORT and local:
+            self.local_control[conn] = ((writer, up_writer), finished)
+        try:
+            await asyncio.gather(
+                self._pump(conn, port, "app", reader, up_writer, local=local, totals=totals),
+                self._pump(conn, port, "scope", up_reader, writer, totals=totals),
+                return_exceptions=True,
+            )
+        finally:
+            self.local_control.pop(conn, None)
+            finished.set()
         self.log.write(event="conn_end", conn=conn, port=port, peer=str(peer), seconds=round(time.monotonic() - started, 1),
                        closed_by=totals.get("first"), app_bytes=totals.get("app", 0), scope_bytes=totals.get("scope", 0))
 
