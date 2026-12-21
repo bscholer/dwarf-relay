@@ -39,6 +39,7 @@ MAX_API_CAPTURE = 1 << 20
 REQUEST_LINE = re.compile(rb"^(GET|POST|PUT|DELETE|PATCH|HEAD) (\S+) HTTP/1\.[01]\r\n", re.MULTILINE)
 MAX_BODY_LOG = 300
 CAPTURE_ACTIVITY_S = 30.0
+UDP_IDLE_S = 30.0  # A discovery sender's socket to the scope closes after this long without traffic.
 CAPTURE_PROGRESS_CMDS = (15209, 15288)
 SECRET = re.compile(rb'("[A-Za-z_]*(?:pwd|password|psd)[A-Za-z_]*"\s*:\s*")[^"]*"', re.IGNORECASE)
 OPCODE_BINARY, OPCODE_CLOSE = 2, 8
@@ -458,11 +459,16 @@ class InjectClient:
 
 
 class UdpRelay(asyncio.DatagramProtocol):
-    """Forward discovery datagrams to the scope, and return replies to each sender."""
+    """Forward discovery datagrams to the scope, and return replies to each sender.
 
-    def __init__(self, upstream: str, port: int, log: Log):
-        self.upstream, self.port, self.log = upstream, port, log
-        self.clients: dict[tuple, asyncio.DatagramTransport] = {}
+    Each sender gets its own socket to the scope, so replies find their way back. The app picks a new
+    source port for every search, so a socket closes once it has been quiet for idle_s: kept forever,
+    they used up the process's open files within days."""
+
+    def __init__(self, upstream: str, port: int, log: Log, idle_s: float = UDP_IDLE_S):
+        self.upstream, self.port, self.log, self.idle_s = upstream, port, log, idle_s
+        self.clients: dict[tuple, asyncio.Future] = {}  # sender -> its socket to the scope, once open
+        self._timers: dict[tuple, asyncio.TimerHandle] = {}
 
     def connection_made(self, transport) -> None:
         self.transport = transport
@@ -472,18 +478,44 @@ class UdpRelay(asyncio.DatagramProtocol):
         asyncio.get_running_loop().create_task(self._forward(data, addr))
 
     async def _forward(self, data: bytes, addr) -> None:
-        if addr not in self.clients:
-            relay = self
+        opening = self.clients.get(addr)
+        if opening is None:
+            # Stored before the await, so a second datagram from the same sender reuses this socket.
+            opening = self.clients[addr] = asyncio.ensure_future(self._open(addr))
+        try:
+            endpoint = await opening
+        except OSError as exc:
+            if self.clients.get(addr) is opening:
+                del self.clients[addr]
+            self.log.write(event="udp_upstream_failed", peer=str(addr), error=str(exc))
+            return
+        endpoint.sendto(data)
+        self._touch(addr)
 
-            class Reply(asyncio.DatagramProtocol):
-                def datagram_received(self, reply: bytes, _):
-                    relay.log.write(event="udp", source="scope", peer=str(addr), hex=reply.hex())
-                    relay.transport.sendto(rename(reply), addr)
+    async def _open(self, addr) -> asyncio.DatagramTransport:
+        relay = self
 
-            self.clients[addr], _ = await asyncio.get_running_loop().create_datagram_endpoint(
-                Reply, remote_addr=(self.upstream, self.port)
-            )
-        self.clients[addr].sendto(data)
+        class Reply(asyncio.DatagramProtocol):
+            def datagram_received(self, reply: bytes, _):
+                relay.log.write(event="udp", source="scope", peer=str(addr), hex=reply.hex())
+                relay.transport.sendto(rename(reply), addr)
+                relay._touch(addr)
+
+        endpoint, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+            Reply, remote_addr=(self.upstream, self.port))
+        return endpoint
+
+    def _touch(self, addr) -> None:
+        timer = self._timers.pop(addr, None)
+        if timer:
+            timer.cancel()
+        self._timers[addr] = asyncio.get_running_loop().call_later(self.idle_s, self._expire, addr)
+
+    def _expire(self, addr) -> None:
+        self._timers.pop(addr, None)
+        opening = self.clients.pop(addr, None)
+        if opening is not None and opening.done() and opening.exception() is None:
+            opening.result().close()
 
 
 def local_ip(upstream: str) -> str:
